@@ -84,21 +84,35 @@ index corpus="corpus" model="nomic-v15":
 worker-secret name:
     {{ pnpm_worker }} exec wrangler secret put {{ name }}
 
-# Checks, then deploys with CORPUS_VERSION set from the chunks in Neon (so a
-# re-index empties the answer cache), then pre-warms the suggested questions.
-# Set NEON_URL as for worker-index-neon. Pre-warming needs ACCESS_KEY, from
-# the environment or worker/.dev.vars; without it, that step is skipped.
-# WORKER_URL overrides the workers.dev address read from wrangler's output
-# (for a custom domain).
-[doc('Check, deploy the Worker, and pre-warm its answer cache (needs NEON_URL)')]
+# The checks every deploy must pass: the contract, type check, lint, and tests
 [group('deploy')]
-worker-deploy: worker-contract-check
-    #!/usr/bin/env bash
-    set -euo pipefail
-    : "${NEON_URL:?Set NEON_URL to the Neon connection string (direct, not pooled)}"
+worker-check: worker-contract-check
     {{ pnpm_worker }} typecheck
     {{ pnpm_worker }} lint
     {{ pnpm_worker }} test
+
+# Use this whenever the corpus changes. The Worker's cache keys hold
+# CORPUS_VERSION, which only a deploy sets. Between an index run and the next
+# deploy, the Worker serves cached answers written from the old chunks, and
+# caches new answers under the old version, where the deploy discards them.
+# One recipe keeps that time to the length of the deploy. The checks run
+# first, so a failing check stops the recipe before the database changes.
+[doc('Check, index the corpus into Neon, deploy, and pre-warm (needs NEON_URL)')]
+[group('deploy')]
+worker-publish corpus="corpus": worker-check (worker-index-neon corpus) worker-deploy
+
+# Checks, then deploys with CORPUS_VERSION set from the chunks in Neon (so a
+# deploy after a re-index empties the answer cache), then pre-warms the
+# suggested questions. Set NEON_URL as for worker-index-neon. Pre-warming
+# needs ACCESS_KEY, from the environment or worker/.dev.vars; without it,
+# that step is skipped. WORKER_URL overrides the workers.dev address read
+# from wrangler's output (for a custom domain).
+[doc('Check, deploy the Worker, and pre-warm its answer cache (needs NEON_URL)')]
+[group('deploy')]
+worker-deploy: worker-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${NEON_URL:?Set NEON_URL to the Neon connection string (direct, not pooled)}"
     version="$(DATABASE_URL="$NEON_URL" {{ pnpm_worker }} exec tsx scripts/corpus-version.ts)"
     echo "==> Deploying with CORPUS_VERSION=$version"
     # pipefail: a failed deploy fails the recipe here.
@@ -197,7 +211,9 @@ worker-contract-check:
 # Workers AI through your wrangler login (about 75 neurons). Runs the
 # migrations, syncs `sources`, and adds, updates, or deletes chunks in
 # chunks_bge_m3 so it matches the corpus; other chunk tables are untouched.
-[doc('Index the corpus with bge-m3 into Neon (needs NEON_URL)')]
+# A deployed Worker keeps its old CORPUS_VERSION until the next deploy, so
+# use `just worker-publish` unless no Worker is deployed yet.
+[doc('Index the corpus with bge-m3 into Neon, without deploying (needs NEON_URL)')]
 [group('worker')]
 worker-index-neon corpus="corpus":
     #!/usr/bin/env bash
@@ -209,6 +225,7 @@ worker-index-neon corpus="corpus":
     export DATABASE_URL="$NEON_URL"
     {{ uv }} run python -m profile_rag.db.migrate
     {{ uv }} run profile-rag index --model bge-m3 --root {{ absolute_path(corpus) }}
+    echo "==> Indexed. A deployed Worker serves its old cached answers until the next \`just worker-deploy\`." >&2
 
 # Check the Worker's search returns the same chunks as Python's hybrid
 # retriever on the dev set. Local database with bge-m3 indexed

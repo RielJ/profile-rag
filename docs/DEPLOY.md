@@ -48,7 +48,7 @@ cd worker && pnpm exec wrangler login
 
    This applies the migrations, then embeds the approved chunks with `bge-m3` on Workers AI (about 75 neurons for the whole corpus) and writes them to `chunks_bge_m3`. Ollama is not needed.
 
-Run `just worker-index-neon corpus` again whenever the corpus changes, then deploy again (step 3), so that the answer cache starts over.
+Use `just worker-index-neon` only for this first load, when no Worker is deployed. After that, publish every corpus change with `just worker-publish` ([Change the corpus](#change-the-corpus)).
 
 ## 2. Set the secrets
 
@@ -79,11 +79,21 @@ NEON_URL='postgresql://...' just worker-deploy   # the direct connection string
 `just worker-deploy`:
 
 1. Checks that the Worker's copy of the prompt and answer rules matches the Python code, and runs the Worker's type check, lint, and tests. A failure stops the deploy.
-2. Hashes the chunks in Neon into `CORPUS_VERSION`. This is part of every cache key, so after a re-index no stored answer outlives the excerpts it cites.
+2. Hashes the chunks in Neon into `CORPUS_VERSION`. This is part of every cache key, so a deploy after a re-index retires every stored answer.
 3. Deploys with `wrangler deploy` and prints the Worker's address, `https://profile-rag-api.<your-subdomain>.workers.dev`.
 4. Asks the questions in `worker/prewarm-questions.txt`, so the website's suggested questions are answered from the cache. Keep that file in step with the website. Pre-warming needs the access key in `ACCESS_KEY` or in `worker/.dev.vars`; without it, this step is skipped. The recipe reads the Worker's `workers.dev` address from wrangler's output. On a custom domain, set `WORKER_URL=https://...` to use that address instead. If no address is found, the deploy still succeeds and the recipe prints the `just worker-prewarm` command to run by hand.
 
-Deploy only with `just worker-deploy`. A plain `wrangler deploy` sets `CORPUS_VERSION` back to `dev`.
+Deploy only with `just worker-deploy` or `just worker-publish`. A plain `wrangler deploy` sets `CORPUS_VERSION` back to `dev`.
+
+### Change the corpus
+
+```sh
+NEON_URL='postgresql://...' just worker-publish   # the direct connection string
+```
+
+`just worker-publish` runs the checks, indexes the corpus into Neon, and then does everything `just worker-deploy` does. A failing check stops it before the database changes.
+
+Do not index without deploying. `CORPUS_VERSION` changes only at a deploy. Between an index run and the next deploy, the Worker serves stored answers that were written from the old chunks, and stores new answers under the old version, where the deploy discards them. If the index step succeeds and the deploy fails, fix the cause and run `just worker-deploy`.
 
 ## 4. Check it
 

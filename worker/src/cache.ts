@@ -3,7 +3,10 @@
  * the rate limits, the embedding, the database, or the model.
  *
  * Asking the same question twice gives the same response, so the model runs
- * once per distinct question for the life of an entry. Two questions share an
+ * once per distinct question for the life of an entry. The exception is
+ * requests that overlap: nothing marks a question as in progress, so each
+ * request that arrives before the first answer is stored runs the model and
+ * is counted against the limits. Two questions share an
  * entry when they are equal after `normalizeQuestion`: case, spacing, Unicode
  * forms, surrounding quotes, and trailing ?!. do not matter. Paraphrases do
  * not share an entry: "Did he work at X?" and "Did he work at Y?" look alike
@@ -11,8 +14,11 @@
  *
  * The key also holds:
  * - `cacheVersion`: bumped when the prompt or the answer format changes.
- * - `corpusVersion`: a hash of the indexed chunks, set at deploy. Re-indexing
- *   changes every key, so no answer outlives the evidence it cites.
+ * - `corpusVersion`: a hash of the indexed chunks, set at deploy. A deploy
+ *   after a re-index changes every key. Between the re-index and the deploy
+ *   the key is the old one: stored answers can cite chunks the database no
+ *   longer has, and new answers are stored where the deploy discards them.
+ *   `just worker-publish` indexes and deploys in one step to keep that short.
  * - `model`: the configured answer model, so a model change starts afresh.
  *
  * Only `answered` and `unknown` responses are stored. A failure is never

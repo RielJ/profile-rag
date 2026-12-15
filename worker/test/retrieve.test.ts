@@ -61,6 +61,19 @@ describe("the search settings", () => {
     expect(KEYWORD_SQL).not.toContain("$5");
   });
 
+  it("read a chunk only if its source has a row in sources", () => {
+    // `profile-rag index` removes a source's row from `sources` before it
+    // removes the chunks, and a failed run leaves the chunks. Each SELECT over
+    // the chunk table must therefore check `sources` itself.
+    const reads = (sql: string) => sql.split("FROM chunks_bge_m3").slice(1);
+    expect(reads(HYBRID_SQL)).toHaveLength(2);
+    expect(reads(KEYWORD_SQL)).toHaveLength(1);
+    for (const read of [...reads(HYBRID_SQL), ...reads(KEYWORD_SQL)]) {
+      const where = read.slice(0, read.indexOf("ORDER BY"));
+      expect(where).toContain("source_id IN (SELECT id FROM sources)");
+    }
+  });
+
   it("keep the keyword search the same in both statements", () => {
     // KEYWORD_SQL takes the question as $1; HYBRID_SQL takes it as $2.
     const shifted = KEYWORD_SQL.replace(/\$(\d)/gu, (_: string, n: string) => `$${Number(n) + 1}`);

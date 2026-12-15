@@ -17,6 +17,7 @@ import httpx
 import psycopg
 import pytest
 import yaml
+from langchain_classic.indexes import SQLRecordManager
 from langchain_core.embeddings import DeterministicFakeEmbedding, Embeddings
 from pydantic import SecretStr
 from typer.testing import CliRunner, Result
@@ -181,6 +182,30 @@ def test_a_rejected_source_loses_its_rows_and_its_sources_row(
     assert counts_line(result) == (
         f"chunks_nomic_v15: {kept} chunks, 0 added, 0 updated, {kept} skipped, {readme} deleted"
     )
+    assert chunk_count(database, "lantern-queue-readme") == 0
+
+
+@pytest.mark.usefixtures("digests", "fake_embeddings")
+def test_rows_left_by_a_killed_run_are_deleted_by_the_next_run(
+    database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = copy_example(tmp_path)
+
+    def killed(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    # Killed after the first run wrote its rows and before it recorded them.
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLRecordManager, "update", killed)
+        assert run("--root", str(root)).exit_code != 0
+    readme = chunk_count(database, "lantern-queue-readme")
+    assert readme > 0
+
+    reject(root, "lantern-queue-readme")
+    result = run("--root", str(root))
+    assert result.exit_code == 0, result.output
+    assert f"chunks_nomic_v15: deleted {readme} rows left by an interrupted run" in result.output
+    assert counts_line(result).endswith(" deleted")
     assert chunk_count(database, "lantern-queue-readme") == 0
 
 

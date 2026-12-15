@@ -602,6 +602,9 @@ def index_command(
             result = indexing.index_corpus(chunks, index_store, record_manager)
         except EmbeddingError as error:
             _fail(_name_chunk(chunks, error))
+    leftover = indexing.delete_unrecorded_rows(database_url, model)
+    if leftover:
+        typer.echo(f"{model.table_name}: deleted {len(leftover)} rows left by an interrupted run")
     typer.echo(
         f"{model.table_name}: {len(chunks)} chunks, {result['num_added']} added,"
         f" {result['num_updated']} updated, {result['num_skipped']} skipped,"

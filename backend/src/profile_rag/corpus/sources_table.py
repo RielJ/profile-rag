@@ -1,10 +1,15 @@
 """Keep the `sources` table equal to the approved entries of sources.yaml.
 
 `sources` (db/migrations/0001_initial.sql) holds one row per approved
-source. Candidate, in-review, and rejected sources never reach it, so
-nothing that reads the database can return unapproved material. The index
+source. Candidate, in-review, and rejected sources never reach it. The index
 command calls `sync_sources` on every run: it writes each approved entry
 and deletes the rows of sources that are no longer approved.
+
+`sources` is what says a source is approved. The chunk tables can lag behind
+it: the index command calls `sync_sources` first and removes a source's
+chunks last, and a run that fails in between leaves those chunks. Code that
+reads a chunk table must therefore also require the chunk's source in
+`sources`, as worker/src/retrieve.ts does.
 """
 
 from dataclasses import dataclass

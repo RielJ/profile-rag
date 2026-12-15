@@ -1,4 +1,4 @@
-"""Tests for `index_corpus` in vectorstore/indexing.py.
+"""Tests for `index_corpus` and `delete_unrecorded_rows` in vectorstore/indexing.py.
 
 Each test gets its own throwaway database, `DeterministicFakeEmbedding`, and
 a record manager from `open_record_manager`. The table comes from
@@ -7,13 +7,14 @@ a record manager from `open_record_manager`. The table comes from
 
 import asyncio
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import psycopg
 import pytest
 from langchain_core.documents import Document
 from langchain_core.embeddings import DeterministicFakeEmbedding, Embeddings
 from langchain_postgres import PGEngine, PGVectorStore
+from psycopg import sql
 
 from profile_rag.vectorstore import indexing, store
 from profile_rag.vectorstore.models import EmbeddingModel, OllamaModel
@@ -69,13 +70,37 @@ class Table:
     def rows(self) -> list[tuple[str, str, str]]:
         """(langchain_id, source_id, chunk_id) of every row, by chunk_id."""
         with psycopg.connect(self.url) as conn:
-            return conn.execute(  # pyrefly: ignore[no-matching-overload]
-                f"SELECT langchain_id, source_id, chunk_id FROM {self.model.table_name}"
-                " ORDER BY chunk_id"
+            return conn.execute(
+                sql.SQL(
+                    "SELECT langchain_id, source_id, chunk_id FROM {} ORDER BY chunk_id"
+                ).format(sql.Identifier(self.model.table_name))
             ).fetchall()
 
     def chunk_ids(self) -> list[str]:
         return [chunk_id for _, _, chunk_id in self.rows()]
+
+    def run_killed_before_recording(self, docs: list[Document]) -> None:
+        """Run `docs`, killed after the rows are written and before their keys are recorded.
+
+        `index()` writes a batch with `add_documents`, then records its keys
+        with `update(..., group_ids=...)`. An earlier `update` call, without
+        `group_ids`, only refreshes the rows that did not change.
+        """
+        real_update = self.record_manager.update
+
+        def update(
+            keys: Sequence[str],
+            group_ids: Sequence[str | None] | None = None,
+            time_at_least: float | None = None,
+        ) -> None:
+            if group_ids is not None:
+                raise KeyboardInterrupt
+            real_update(keys, time_at_least=time_at_least)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(self.record_manager, "update", update)
+            with pytest.raises(KeyboardInterrupt):
+                self.run(docs)
 
 
 @pytest.fixture
@@ -200,3 +225,40 @@ def test_two_models_do_not_delete_each_other(
 
 def test_record_namespace_names_the_table() -> None:
     assert indexing.record_namespace(SMALL) == "pgvector/chunks_small_8"
+
+
+def test_a_row_left_by_a_killed_run_is_deleted(table: Table) -> None:
+    table.run(CORPUS)
+    draft = chunk("lantern-queue", "a", "lantern-queue, second draft.")
+    table.run_killed_before_recording([*RESUME, draft, README[1]])
+
+    # lantern-queue then loses approval. The run deletes the rows it has keys
+    # for and keeps the draft, which no run recorded.
+    table.run(RESUME)
+    assert [source_id for _, source_id, _ in table.rows()].count("lantern-queue") == 1
+
+    assert indexing.delete_unrecorded_rows(table.url, table.model) == ["lantern-queue:v1:a"]
+    assert table.chunk_ids() == ["resume-2026:v1:a", "resume-2026:v1:b"]
+
+
+def test_a_complete_run_leaves_no_row_to_delete(table: Table) -> None:
+    table.run(CORPUS)
+    assert indexing.delete_unrecorded_rows(table.url, table.model) == []
+    assert len(table.rows()) == 4
+
+
+def test_another_models_key_does_not_keep_a_row(
+    engine: PGEngine, empty_database_url: str, table: Table
+) -> None:
+    # Both tables hash the same chunk to the same key, so only the namespace
+    # tells their records apart.
+    other = Table(engine, empty_database_url, OTHER)
+    other.run(README)
+    table.run_killed_before_recording(README)
+
+    assert indexing.delete_unrecorded_rows(table.url, table.model) == [
+        "lantern-queue:v1:a",
+        "lantern-queue:v1:b",
+    ]
+    assert table.rows() == []
+    assert len(other.rows()) == 2

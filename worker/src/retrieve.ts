@@ -18,6 +18,11 @@
  * The settings (table, model, k, candidates, RRF constant, visibility
  * values) come from the Python code through generated/backend-contract.json.
  *
+ * Each read of the chunk table also requires a row in `sources` for the
+ * chunk's source. `profile-rag index` removes that row before it removes the
+ * chunks, and a failed or killed run leaves the chunks, so the chunk table
+ * alone can hold text that is no longer approved.
+ *
  * Every value in the SQL is a parameter. The table name cannot be one, so it
  * is written into the statement, and the module refuses to load if it
  * differs from the contract's table.
@@ -45,6 +50,9 @@ if (SEARCH.table !== TABLE || SEARCH.embedding_model !== EMBEDDING_MODEL) {
   );
 }
 
+/** True for a chunk whose source is approved, that is, has a row in `sources`. */
+const APPROVED = "source_id IN (SELECT id FROM sources)";
+
 /**
  * The keyword half, shared by both statements so it cannot drift: the
  * question parsed into an OR of quoted lexemes, then the best matches.
@@ -60,7 +68,7 @@ const keywordCte = (visible: string, candidates: string) => String.raw`keyword A
   SELECT 'keyword' AS list, chunk_id, source_id, attribution, content, langchain_metadata AS metadata,
          -ts_rank_cd(content_tsv, query.q) AS order_key
   FROM chunks_bge_m3, query
-  WHERE content_tsv @@ query.q AND visibility = ANY(${visible}::text[])
+  WHERE content_tsv @@ query.q AND visibility = ANY(${visible}::text[]) AND ${APPROVED}
   ORDER BY ts_rank_cd(content_tsv, query.q) DESC, chunk_id
   LIMIT ${candidates}
 )`;
@@ -80,7 +88,7 @@ dense AS (
   SELECT 'dense' AS list, chunk_id, source_id, attribution, content, langchain_metadata AS metadata,
          embedding <=> $1::vector AS order_key
   FROM chunks_bge_m3
-  WHERE visibility = ANY($4::text[])
+  WHERE visibility = ANY($4::text[]) AND ${APPROVED}
   ORDER BY embedding <=> $1::vector
   LIMIT $5
 ),

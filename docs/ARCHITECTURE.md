@@ -181,6 +181,8 @@ just index corpus qwen3-06b                 # the second model's table
 
 `profile-rag index` checks that Ollama has the model with the digest in `vectorstore/models.py`, writes the approved entries to `sources`, and indexes every chunk. A second run with nothing changed reports every chunk as skipped. A source that lost approval loses its rows.
 
+The run removes a source's row from `sources` first and its chunks last. If the run fails or is killed in between, the chunks stay in the model's table until a run completes. A run that is killed after it writes rows and before it records them leaves rows that the cleanup of `index()` never deletes; every complete run deletes them (`indexing.delete_unrecorded_rows`) and prints how many. Because of both cases, code that reads a chunk table must also require the chunk's source in `sources`. The Worker's search does (`worker/src/retrieve.ts`). The Python retrievers, which run only against the local database, do not. Run one `profile-rag index` at a time per database.
+
 To search, give a question and a mode:
 
 ```sh

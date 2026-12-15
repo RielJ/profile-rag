@@ -89,6 +89,48 @@ describe("forwardWithResult", () => {
     expect(resultOf(text)).toEqual(UNKNOWN);
   });
 
+  it("sends each piece to the visitor as the model sends it, not all at the end", async () => {
+    // Deployed, reading the copy with `new Response(copy).text()` held back the
+    // visitor's branch until Workers AI's stream had ended: 21 chunks in 3 ms.
+    // This test does not reproduce that. Local workerd streams a JS-backed
+    // body either way, and cannot pipe a native one here (support/streams.ts).
+    // It guards the part it can: no piece waits for the model to finish.
+    const pieces = [
+      'data: {"a":1}\n\n',
+      'data: {"a":2}\n\n',
+      'data: {"a":3}\n\n',
+      'data: {"a":4}\n\n',
+    ];
+    let modelEnded = false;
+    const body = pacedStreamOf(pieces, 30).pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        flush() {
+          modelEnded = true;
+        },
+      }),
+    );
+    const pending: Promise<unknown>[] = [];
+    const out = forwardWithResult({
+      body,
+      signal: new AbortController().signal,
+      finish: () => UNKNOWN,
+      fail: (error) => {
+        throw error;
+      },
+      waitUntil: (promise) => pending.push(promise),
+    });
+    const reader = out.getReader();
+    const first = await within(2_000, reader.read());
+    expect(first.done).toBe(false);
+    expect(modelEnded).toBe(false);
+    const decoder = new TextDecoder();
+    let text = decoder.decode(first.value, { stream: true });
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+      text += decoder.decode(chunk.value, { stream: true });
+    await Promise.all(pending);
+    expect(text).toBe(pieces.join("") + resultEvent(UNKNOWN));
+  });
+
   it("forwards a stream that arrives in many pieces", async () => {
     const { text, seen } = await forward(streamOf(workersAiStream, 97));
     expect(text).toBe(workersAiStream + resultEvent(UNKNOWN));

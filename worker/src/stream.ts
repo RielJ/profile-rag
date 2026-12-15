@@ -7,8 +7,13 @@
  *
  * Reading the events in JavaScript one by one costs over 100 ms CPU per
  * answer (the plan's spike); the Free plan allows 10 ms. So the stream is
- * teed. One branch is piped natively into the response, the other is read
- * with one native `Response.text()`, and the reply is parsed once at the end.
+ * teed. One branch is piped natively into the response. The other is read
+ * chunk by chunk, keeping the raw bytes without decoding or parsing them,
+ * and the reply is decoded and parsed once at the end.
+ *
+ * Not `new Response(copy).text()`: deployed, that held back the piped branch
+ * until the model's stream had ended, so the visitor got the whole answer
+ * at once (21 chunks in 3 ms, where the model spread 274 over 3.5 s).
  *
  * The copy decides the result, not the pipe. The pipe also depends on the
  * visitor, who can close the tab or read slowly after the model has answered;
@@ -66,7 +71,7 @@ export function forwardWithResult({
   // The pipe rejects when the visitor leaves, and nothing waits for it until
   // the copy has ended.
   piped.catch(() => {});
-  const read = new Response(toRead).text();
+  const read = readAll(toRead);
   // After an abort the copy may never finish; nothing waits for it then.
   read.catch(() => {});
 
@@ -95,6 +100,15 @@ export function forwardWithResult({
     })(),
   );
   return out.readable;
+}
+
+/** The whole stream as text. Rejects if the stream errors. */
+async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+    chunks.push(chunk.value);
+  return new Blob(chunks).text();
 }
 
 /** True once `promise` settles either way, false if `ms` passes first. */

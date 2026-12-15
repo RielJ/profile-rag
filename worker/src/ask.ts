@@ -162,8 +162,11 @@ export async function askStream(question: string, deps: AskDeps): Promise<Respon
     signal,
     finish: (events) => {
       let result: AskResponse;
+      let invented: string[] | undefined;
       try {
-        result = resultOf(replyOf(events), chunks, started.model, requestId);
+        result = resultOf(replyOf(events), chunks, started.model, requestId, (ids) => {
+          invented = ids;
+        });
       } catch (error) {
         // A bug here, not the model: say so, and do not cache it.
         log({
@@ -179,9 +182,7 @@ export async function askStream(question: string, deps: AskDeps): Promise<Respon
         event: "answer",
         request_id: requestId,
         model: started.model,
-        status: result.status,
-        ...(result.status === "failed" ? { error: result.error } : {}),
-        ...errorStreamHead(result, events),
+        ...answerDetails(result, events, chunks, invented),
       });
       if (deps.cache) waitUntil(deps.cache.write(result));
       return result;
@@ -197,6 +198,23 @@ export async function askStream(question: string, deps: AskDeps): Promise<Respon
   return eventStream(body, requestId);
 }
 
+/** What the `answer` log line says about `result`. */
+function answerDetails(
+  result: AskResponse,
+  events: string,
+  chunks: readonly Chunk[],
+  invented: string[] | undefined,
+): Record<string, unknown> {
+  return {
+    status: result.status,
+    ...(result.status === "failed" ? { error: result.error } : {}),
+    ...errorStreamHead(result, events),
+    // Chunk IDs only, no text: enough to see whether the model mangled an ID
+    // it was given or made one up.
+    ...(invented ? { invented, retrieved: chunks.map((chunk) => chunk.chunkId) } : {}),
+  };
+}
+
 function eventStream(body: BodyInit, requestId: string): Response {
   return new Response(body, {
     headers: {
@@ -207,12 +225,16 @@ function eventStream(body: BodyInit, requestId: string): Response {
   });
 }
 
-/** The checked response for the model's `reply`, citing `chunks`. */
+/**
+ * The checked response for the model's `reply`, citing `chunks`. An answer
+ * citing IDs that are not among `chunks` fails, and `onInvented` gets them.
+ */
 export function resultOf(
   reply: string,
   chunks: readonly Chunk[],
   model: string,
   requestId: string,
+  onInvented: (ids: string[]) => void = () => {},
 ): AskResponse {
   try {
     const answer = checkCitations(
@@ -221,7 +243,10 @@ export function resultOf(
     );
     return toResponse(answer, chunks, model);
   } catch (error) {
-    if (error instanceof InventedCitation) return failed("invented_citation", requestId);
+    if (error instanceof InventedCitation) {
+      onInvented(error.invented);
+      return failed("invented_citation", requestId);
+    }
     if (error instanceof BadReply) return failed("bad_reply", requestId);
     throw error;
   }

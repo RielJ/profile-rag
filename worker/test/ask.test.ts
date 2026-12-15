@@ -265,6 +265,18 @@ describe("askStream", () => {
     expect(answer?.["events_head"]).toContain("4006");
   });
 
+  it("logs the invented and the retrieved chunk IDs when the answer cites one it was not given", async () => {
+    const reply = '{"status":"answered","answer":"Yes.","citations":["resume:1","resume:9"]}';
+    const { text, logs } = await ask("q", {
+      retrieve: async () => [chunk("resume:1"), chunk("resume:2")],
+      startModel: replying(reply),
+    });
+    expect(resultIn(text)).toEqual(failed("invented_citation", "req1"));
+    const answer = logs.find((line) => line["event"] === "answer");
+    expect(answer?.["invented"]).toEqual(["resume:9"]);
+    expect(answer?.["retrieved"]).toEqual(["resume:1", "resume:2"]);
+  });
+
   it("ends a stream with internal_error, not a model failure, when building the result has a bug", async () => {
     // A chunk with no heading path makes toCitation throw a TypeError: a bug, not a bad reply.
     const broken: Chunk = { ...chunk("resume:1"), headingPath: undefined as never };

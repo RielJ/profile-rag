@@ -5,15 +5,19 @@
  *     event: result
  *     data: {"status": "answered", ...}
  *
- * Reading the events in JavaScript one by one costs over 100 ms CPU per
- * answer (the plan's spike); the Free plan allows 10 ms. So the stream is
- * teed. One branch is piped natively into the response. The other is read
- * chunk by chunk, keeping the raw bytes without decoding or parsing them,
- * and the reply is decoded and parsed once at the end.
+ * Any JavaScript that runs once per chunk is billed as CPU; the Free plan
+ * allows 10 ms per request and a model stream has a few hundred chunks. So
+ * the stream is teed and neither branch is read in JavaScript:
  *
- * Not `new Response(copy).text()`: deployed, that held back the piped branch
- * until the model's stream had ended, so the visitor got the whole answer
- * at once (21 chunks in 3 ms, where the model spread 274 over 3.5 s).
+ * - One branch is piped natively into the response.
+ * - The other, the copy, is read natively with `new Response(copy).text()`,
+ *   but only once the pipe has settled (or the deadline has passed). Read
+ *   while the pipe runs, it held back the piped branch until the model's
+ *   stream had ended, so the visitor got the whole answer at once.
+ *
+ * Measured on deployed Workers with a recorded 239-chunk answer (15 Dec):
+ * reading the copy chunk by chunk in JavaScript cost 38 to 54 ms CPU; this
+ * costs 1 to 2 ms, and the visitor still gets the chunks over 2.9 s.
  *
  * The copy decides the result, not the pipe. The pipe also depends on the
  * visitor, who can close the tab or read slowly after the model has answered;
@@ -71,7 +75,13 @@ export function forwardWithResult({
   // The pipe rejects when the visitor leaves, and nothing waits for it until
   // the copy has ended.
   piped.catch(() => {});
-  const read = readAll(toRead);
+  // The pipe settles when the model's stream has ended and the visitor has
+  // read it, or when the visitor leaves. A visitor who reads too slowly
+  // holds it open, so the deadline starts the read too; from then on the
+  // rest of their stream may arrive at once.
+  const read = Promise.race([piped.then(nothing, nothing), abortOf(signal)]).then(() =>
+    new Response(toRead).text(),
+  );
   // After an abort the copy may never finish; nothing waits for it then.
   read.catch(() => {});
 
@@ -102,13 +112,14 @@ export function forwardWithResult({
   return out.readable;
 }
 
-/** The whole stream as text. Rejects if the stream errors. */
-async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
-    chunks.push(chunk.value);
-  return new Blob(chunks).text();
+const nothing = (): void => {};
+
+/** Resolves when `signal` aborts; never settles otherwise. */
+function abortOf(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) resolve();
+    else signal.addEventListener("abort", () => resolve(), { once: true });
+  });
 }
 
 /** True once `promise` settles either way, false if `ms` passes first. */

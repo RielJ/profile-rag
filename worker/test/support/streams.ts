@@ -18,3 +18,23 @@ export function streamOf(text: string, size = text.length || 1): ReadableStream<
     },
   });
 }
+
+/**
+ * A JS-backed stream that sends one of `pieces` every `gapMs`, then ends. For
+ * tests where the visitor does something while the model is still answering.
+ */
+export function pacedStreamOf(
+  pieces: readonly string[],
+  gapMs: number,
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let next = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      await new Promise((resolve) => setTimeout(resolve, gapMs));
+      const piece = pieces[next++];
+      if (piece === undefined) controller.close();
+      else controller.enqueue(encoder.encode(piece));
+    },
+  });
+}

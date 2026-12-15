@@ -17,12 +17,14 @@ import { neon } from "@neondatabase/serverless";
 import { hasAccessKey } from "./access";
 import { askStream, readQuestion, type AskDeps } from "./ask";
 import { questionCacheKey, readCached, writeCached } from "./cache";
-import { limitsFrom, visitorAddress, visitorId } from "./limits";
+import { limitsFrom, QuestionLimiter, visitorAddress, visitorId } from "./limits";
 import { groq, withFallback, workersAi } from "./model";
 import { retrieve, workersAiEmbed, type Query } from "./retrieve";
-import { WARM_QUESTIONS, warmOne } from "./warm";
+import { kvCursor, WARM_QUESTIONS, warmOne } from "./warm";
 
-export { QuestionLimiter } from "./limits";
+// Cloudflare finds a Durable Object class by its export from the entry module
+// (wrangler.jsonc, durable_objects).
+export { QuestionLimiter };
 
 /** The one limiter object that holds every count (src/limits.ts). */
 const LIMITER_NAME = "global";
@@ -50,7 +52,7 @@ async function answerDeps(
   env: Env,
   ctx: ExecutionContext,
   requestId: string,
-): Promise<Omit<AskDeps, "takeQuestion">> {
+): Promise<Omit<AskDeps, "takeQuestion" | "giveBackQuestion">> {
   // One HTTP round trip per query; neon() throws without a URL, inside retrieve's error handling.
   const query: Query = (text, params) => neon(env.DATABASE_URL).query(text, params);
   const embed = workersAiEmbed(env.AI);
@@ -83,6 +85,31 @@ async function answerDeps(
   };
 }
 
+/**
+ * The question limits for one request. `giveBackQuestion` undoes exactly the
+ * count `takeQuestion` made: the same visitor at the same time.
+ */
+function questionLimits(
+  request: Request,
+  env: Env,
+): Required<Pick<AskDeps, "takeQuestion" | "giveBackQuestion">> {
+  const limiter = env.LIMITER.getByName(LIMITER_NAME);
+  let taken: { visitor: string; atMs: number } | undefined;
+  return {
+    takeQuestion: async () => {
+      // The caller checked the access key, so the proxy's visitor header is trusted.
+      const visitor = await visitorId(visitorAddress(request, true));
+      const atMs = Date.now();
+      const result = await limiter.take(visitor, atMs, limitsFrom(env));
+      if (result.ok) taken = { visitor, atMs };
+      return result;
+    },
+    giveBackQuestion: async () => {
+      if (taken) await limiter.giveBack(taken.visitor, taken.atMs);
+    },
+  };
+}
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const requestId = newRequestId();
@@ -104,13 +131,8 @@ export default {
 
       return askStream(read.question, {
         ...(await answerDeps(read.question, env, ctx, requestId)),
-        // The access key was checked above, so the proxy's visitor header is trusted.
-        takeQuestion: async () =>
-          env.LIMITER.getByName(LIMITER_NAME).take(
-            await visitorId(visitorAddress(request, true)),
-            Date.now(),
-            limitsFrom(env),
-          ),
+        // The access key was checked above.
+        ...questionLimits(request, env),
       });
     }
 
@@ -121,6 +143,7 @@ export default {
     const requestId = newRequestId();
     const warmed = await warmOne({
       questions: WARM_QUESTIONS,
+      cursor: kvCursor(env.ANSWERS),
       isCached: async (question) =>
         (await readCached(env.ANSWERS, await questionCacheKey(question, env))) !== null,
       // No question limits: the cron is not a visitor, and asks at most once an hour.

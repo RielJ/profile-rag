@@ -15,7 +15,7 @@ import { ModelFailed, type StartModel } from "../src/model";
 import type { Message } from "../src/prompt";
 import { resultEvent } from "../src/stream";
 import { readResultEvent as resultIn } from "./support/events";
-import { streamOf } from "./support/streams";
+import { pacedStreamOf, streamOf } from "./support/streams";
 
 const chunk = (chunkId: string): Chunk => ({
   chunkId,
@@ -166,6 +166,89 @@ describe("askStream", () => {
     expect(JSON.parse(text)).toEqual(failed("pi_timeout", "req1"));
   });
 
+  describe("giving a counted question back", () => {
+    /** Limits that record each call. */
+    const counting = () => {
+      const calls: string[] = [];
+      const deps: Partial<AskDeps> = {
+        takeQuestion: async () => {
+          calls.push("take");
+          return { ok: true };
+        },
+        giveBackQuestion: async () => {
+          calls.push("give back");
+        },
+      };
+      return { calls, deps };
+    };
+
+    it("gives the question back when search fails", async () => {
+      const { calls, deps } = counting();
+      const { response } = await ask("q", {
+        ...deps,
+        retrieve: async () => {
+          throw new Error("Neon is suspended");
+        },
+      });
+      expect(response.status).toBe(503);
+      expect(calls).toEqual(["take", "give back"]);
+    });
+
+    it("gives the question back when no model starts", async () => {
+      const { calls, deps } = counting();
+      const { response } = await ask("q", {
+        ...deps,
+        startModel: async () => {
+          throw new ModelFailed("Groq answered HTTP 429");
+        },
+      });
+      expect(response.status).toBe(502);
+      expect(calls).toEqual(["take", "give back"]);
+    });
+
+    it("keeps the question counted once the model has started, whatever the result", async () => {
+      const answered = counting();
+      await ask("q", answered.deps);
+      const badReply = counting();
+      await ask("q", { ...badReply.deps, startModel: replying("not json") });
+      const broken = counting();
+      await ask("q", {
+        ...broken.deps,
+        startModel: async () => ({
+          model: "test-model",
+          body: new ReadableStream({
+            start: (controller) => controller.error(new Error("the model's stream broke")),
+          }),
+        }),
+      });
+      expect([answered.calls, badReply.calls, broken.calls]).toEqual([
+        ["take"],
+        ["take"],
+        ["take"],
+      ]);
+    });
+
+    it("still answers the failure when giving back fails", async () => {
+      const { response, text, logs } = await ask("q", {
+        takeQuestion: async () => ({ ok: true }),
+        giveBackQuestion: async () => {
+          throw new Error("the limiter is unreachable");
+        },
+        retrieve: async () => {
+          throw new Error("Neon is suspended");
+        },
+      });
+      expect(response.status).toBe(503);
+      expect(JSON.parse(text)).toEqual(failed("retrieval_failed", "req1"));
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          event: "give_back_failed",
+          cause: "Error: the limiter is unreachable",
+        }),
+      );
+    });
+  });
+
   it("ends a stream with bad_reply when the model's reply is not the JSON answer", async () => {
     const { response, text } = await ask("q", { startModel: replying("Sure! He is great.") });
     expect(response.status).toBe(200);
@@ -298,6 +381,35 @@ describe("askStream with the cache and the limits", () => {
     const { text } = await ask("q", { cache, takeQuestion: async () => ({ ok: true }) });
     expect(resultIn(text)).toEqual(UNKNOWN);
     expect(writes).toEqual([UNKNOWN]);
+  });
+
+  it("stores a fresh answer when the visitor leaves part-way, and logs that they left", async () => {
+    const { cache, writes } = memoryCache();
+    const pending: Promise<unknown>[] = [];
+    const logs: Record<string, unknown>[] = [];
+    const events = sse('{"status":"unknown","reason":"not covered"}');
+    const middle = Math.floor(events.length / 2);
+    const response = await askStream("q", {
+      requestId: "req1",
+      cache,
+      retrieve: async () => CHUNKS,
+      startModel: async () => ({
+        model: "test-model",
+        body: pacedStreamOf([events.slice(0, middle), events.slice(middle)], 20),
+      }),
+      waitUntil: (promise) => pending.push(promise),
+      log: (event) => logs.push(event),
+    });
+    const reader = response.body?.getReader();
+    await reader?.read();
+    await reader?.cancel(new Error("client disconnected"));
+    // The cache write is added to `pending` while the forward is still running.
+    for (let settled = -1; settled !== pending.length;) {
+      settled = pending.length;
+      await Promise.allSettled(pending);
+    }
+    expect(writes).toEqual([UNKNOWN]);
+    expect(logs.map((line) => line["event"])).toEqual(["answer", "client_gone"]);
   });
 
   it("passes a failed result to the cache, which refuses to store it", async () => {

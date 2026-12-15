@@ -5,7 +5,7 @@ import { modelFailure } from "../src/failure";
 import { forwardWithResult, resultEvent } from "../src/stream";
 import workersAiStream from "./fixtures/workers-ai-gpt-oss.sse.txt";
 import { readResultEvent as resultOf } from "./support/events";
-import { streamOf } from "./support/streams";
+import { pacedStreamOf, streamOf } from "./support/streams";
 
 const UNKNOWN: AskResponse = { status: "unknown", reason: "not covered", model: "m" };
 
@@ -165,6 +165,69 @@ describe("forwardWithResult", () => {
     await within(2_000, Promise.all(pending));
     expect(String(errors[0])).toContain("timed out");
     void out.cancel().catch(() => {});
+  });
+
+  it("builds the result from the whole stream when the visitor leaves part-way", async () => {
+    // A reload or a closed tab cancels the response. The model still finishes,
+    // so its answer must reach `finish`, which stores it for the next visitor.
+    const pending: Promise<unknown>[] = [];
+    const seen: string[] = [];
+    const errors: unknown[] = [];
+    let gone = 0;
+    const events = ["data: 1\n\n", "data: 2\n\n", "data: 3\n\n"];
+    const out = forwardWithResult({
+      body: pacedStreamOf(events, 20),
+      signal: new AbortController().signal,
+      finish: (text) => {
+        seen.push(text);
+        return UNKNOWN;
+      },
+      fail: (error) => {
+        errors.push(error);
+        return failed("pi_failed", "req1");
+      },
+      gone: () => {
+        gone += 1;
+      },
+      waitUntil: (promise) => pending.push(promise),
+    });
+    const reader = out.getReader();
+    await reader.read();
+    await reader.cancel(new Error("client disconnected"));
+    await within(2_000, Promise.all(pending));
+    expect(errors).toEqual([]);
+    expect(seen).toEqual([events.join("")]);
+    expect(gone).toBe(1);
+  });
+
+  it("builds the result when the visitor has not read the stream by the deadline", async () => {
+    // The model finished in time; only the visitor is slow. That is not a timeout.
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("timed out")), 10);
+    const pending: Promise<unknown>[] = [];
+    const errors: unknown[] = [];
+    let gone = 0;
+    const out = forwardWithResult({
+      body: streamOf("data: {}\n\n"),
+      signal: controller.signal,
+      graceMs: 10,
+      finish: () => UNKNOWN,
+      fail: (error) => {
+        errors.push(error);
+        return failed("pi_timeout", "req1");
+      },
+      gone: () => {
+        gone += 1;
+      },
+      waitUntil: (promise) => pending.push(promise),
+    });
+    // Past the deadline and the grace before the visitor reads anything.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const text = await within(2_000, new Response(out).text());
+    await Promise.all(pending);
+    expect(errors).toEqual([]);
+    expect(text).toBe(`data: {}\n\n${resultEvent(UNKNOWN)}`);
+    expect(gone).toBe(0);
   });
 
   it("ends with a failure when building the result throws", async () => {

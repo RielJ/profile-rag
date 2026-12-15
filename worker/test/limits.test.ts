@@ -61,6 +61,37 @@ describe("QuestionLimiter", () => {
     expect(await stub.take("c", T0, LIMITS)).toEqual({ ok: false, limit: "day" });
   });
 
+  it("gives a question back to the visitor and to the day", async () => {
+    const stub = limiter();
+    await stub.take("a", T0, LIMITS);
+    await stub.take("a", T0, LIMITS);
+    await stub.take("b", T0, LIMITS);
+    await stub.giveBack("a", T0);
+    // a is back at 1 of 2 and the day at 2 of 3, so exactly one more fits.
+    expect(await stub.take("a", T0, LIMITS)).toEqual({ ok: true });
+    expect(await stub.take("a", T0, LIMITS)).toEqual({ ok: false, limit: "visitor" });
+    expect(await stub.take("c", T0, LIMITS)).toEqual({ ok: false, limit: "day" });
+  });
+
+  it("gives nothing back below zero", async () => {
+    const stub = limiter();
+    await stub.giveBack("a", T0);
+    await stub.giveBack("a", T0);
+    await stub.take("a", T0, LIMITS);
+    await stub.take("a", T0, LIMITS);
+    expect(await stub.take("a", T0, LIMITS)).toEqual({ ok: false, limit: "visitor" });
+  });
+
+  it("gives a question back only in the hour it was counted in", async () => {
+    const stub = limiter();
+    await stub.take("a", T0, LIMITS);
+    await stub.take("a", T0 + HOUR, LIMITS);
+    await stub.take("a", T0 + HOUR, LIMITS);
+    // The question from the earlier hour is no longer in a's count for this hour.
+    await stub.giveBack("a", T0);
+    expect(await stub.take("a", T0 + HOUR, LIMITS)).toEqual({ ok: false, limit: "visitor" });
+  });
+
   it("refuses everything when a limit is 0", async () => {
     const stub = limiter();
     expect(await stub.take("a", T0, { perVisitorPerHour: 5, perDay: 0 })).toEqual({

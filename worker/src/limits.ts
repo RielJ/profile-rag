@@ -6,6 +6,11 @@
  * Only fresh questions count. A cache hit is answered before the limits
  * (src/cache.ts) and costs nothing, so it is never refused.
  *
+ * A fresh question is counted before search. If search fails or no model
+ * starts, the visitor got nothing and no model ran, so the question is given
+ * back (src/ask.ts). Once a model has started, the question stays counted
+ * whatever the result: the model's work was spent.
+ *
  * One Durable Object instance ("global") holds every count, so the counts
  * are exact across all Worker isolates and survive restarts. Its storage is
  * SQLite, which the Workers Free plan includes. A question goes through it
@@ -81,6 +86,22 @@ export class QuestionLimiter extends DurableObject<Env> {
       day,
     );
     return { ok: true };
+  }
+
+  /**
+   * Undo one `take` that `visitor` made at `takenAtMs`. A count never goes
+   * below zero, and a window that has already ended is left alone.
+   */
+  giveBack(visitor: string, takenAtMs: number): void {
+    this.sql.exec(
+      "UPDATE visitor_hour SET count = count - 1 WHERE visitor = ? AND hour = ? AND count > 0",
+      visitor,
+      Math.floor(takenAtMs / MS_PER_HOUR),
+    );
+    this.sql.exec(
+      "UPDATE day_total SET count = count - 1 WHERE day = ? AND count > 0",
+      Math.floor(takenAtMs / MS_PER_DAY),
+    );
   }
 
   private count(query: string, ...bindings: (string | number)[]): number {

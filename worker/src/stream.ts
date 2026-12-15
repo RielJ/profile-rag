@@ -9,6 +9,11 @@
  * answer (the plan's spike); the Free plan allows 10 ms. So the stream is
  * teed. One branch is piped natively into the response, the other is read
  * with one native `Response.text()`, and the reply is parsed once at the end.
+ *
+ * The copy decides the result, not the pipe. The pipe also depends on the
+ * visitor, who can close the tab or read slowly after the model has answered;
+ * the copy depends on the model alone. So an answer the model finished is
+ * built (and cached by `finish`) even if no one is left to receive it.
  */
 
 import type { AskResponse, FailedResponse } from "./contract";
@@ -25,15 +30,18 @@ export interface ForwardOptions {
   signal: AbortSignal;
   graceMs?: number;
   /**
-   * How long to wait for a `body` that ignored the deadline to end. Until it
-   * ends, the pipe holds the visitor's stream and nothing else can write to
-   * it; past this, the forward gives up and the stream stays open.
+   * How long to wait for the pipe once the result is built. The pipe holds
+   * the visitor's stream, and nothing else can write to it, until `body` has
+   * ended (it may have ignored the deadline) and the visitor has read it all.
+   * Past this, the forward gives up and the stream stays open.
    */
   stuckMs?: number;
   /** The result for the whole event stream, once it has ended. */
   finish: (events: string) => AskResponse;
-  /** The result when the stream fails or `signal` aborts it. */
+  /** The result when the model's stream fails or `signal` aborts it. */
   fail: (error: unknown) => FailedResponse;
+  /** Called when the result could not be written because the visitor left. */
+  gone?: () => void;
   /** Keeps the Worker alive until the result is written (ExecutionContext.waitUntil). */
   waitUntil: (promise: Promise<unknown>) => void;
 }
@@ -44,6 +52,7 @@ export function forwardWithResult({
   signal,
   finish,
   fail,
+  gone,
   waitUntil,
   graceMs = 5_000,
   stuckMs = 30_000,
@@ -54,6 +63,9 @@ export function forwardWithResult({
   // No `signal` here: in workerd an aborted pipe still waits for the model's
   // next read, so it releases `out` no sooner than waiting for the pipe does.
   const piped = toVisitor.pipeTo(out.writable, { preventClose: true, preventAbort: true });
+  // The pipe rejects when the visitor leaves, and nothing waits for it until
+  // the copy has ended.
+  piped.catch(() => {});
   const read = new Response(toRead).text();
   // After an abort the copy may never finish; nothing waits for it then.
   read.catch(() => {});
@@ -62,14 +74,15 @@ export function forwardWithResult({
     (async () => {
       let result: AskResponse;
       try {
-        // Once the pipe has finished, the model's stream has ended, so the copy ends too.
-        await Promise.race([piped, abortedAfter(signal, graceMs)]);
-        result = finish(await read);
+        // Not `piped`: that rejects when the visitor leaves and waits when
+        // the visitor reads slowly, and neither says the model failed.
+        result = finish(await Promise.race([read, abortedAfter(signal, graceMs)]));
       } catch (error) {
         result = fail(error);
       }
-      // A model that ignored the abort holds `out` through the pipe until its
-      // stream ends or fails. Wait for that, but not forever.
+      // The pipe holds `out` until the model's stream has ended or failed (it
+      // may have ignored the abort) and the visitor has read it, or the
+      // visitor has left. Wait for that, but not forever.
       if (!(await settlesWithin(piped, stuckMs))) return;
       try {
         const writer = out.writable.getWriter();
@@ -77,6 +90,7 @@ export function forwardWithResult({
         await writer.close();
       } catch {
         // The visitor has gone; there is no one to tell.
+        gone?.();
       }
     })(),
   );

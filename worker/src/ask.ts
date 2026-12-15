@@ -3,7 +3,8 @@
  *
  * 1. The answer cache. A hit is the `result` event alone, with
  *    `"cached": true`: no limits, embedding, search, or model.
- * 2. The question limits. Over one: 429 `rate_limited`.
+ * 2. The question limits. Over one: 429 `rate_limited`. A counted question is
+ *    given back if search fails or no model starts (src/limits.ts).
  * 3. Search, start the model, and stream its events followed by the checked
  *    result, which is then stored in the cache.
  *
@@ -14,6 +15,9 @@
  * event's `FailedResponse`, after a 200: `pi_failed` or `pi_timeout` if the
  * model's stream breaks, `bad_reply` or `invented_citation` if its reply is
  * wrong, and `internal_error` if building the result has a bug.
+ *
+ * A visitor who leaves part-way does not fail the answer: the model's stream
+ * is read to its end, the result is stored, and the log gets `client_gone`.
  */
 
 import { BadReply, checkCitations, InventedCitation, parseAnswer } from "./answer";
@@ -22,7 +26,7 @@ import type { Chunk } from "./chunk";
 import { toResponse } from "./citations";
 import { failed, type AskResponse, type FailedResponse } from "./contract";
 import { FAILED_STATUS, modelFailure, type RefusedCode } from "./failure";
-import { hasModelOutput, replyOf, type StartModel } from "./model";
+import { hasModelOutput, replyOf, type ModelStream, type StartModel } from "./model";
 import { buildMessages } from "./prompt";
 import type { TakeResult } from "./limits";
 import { forwardWithResult, resultEvent } from "./stream";
@@ -64,6 +68,11 @@ export interface AskDeps {
   cache?: QuestionCache;
   /** Counts one fresh question against the limits. Throws if the limiter fails. */
   takeQuestion?: () => Promise<TakeResult>;
+  /**
+   * Undoes the count `takeQuestion` made, when the question failed before a
+   * model started. If it throws, the question stays counted.
+   */
+  giveBackQuestion?: () => Promise<void>;
   /** The chunks to answer from, best first. Throws if search fails. */
   retrieve: (question: string) => Promise<Chunk[]>;
   startModel: StartModel;
@@ -108,6 +117,17 @@ export async function askStream(question: string, deps: AskDeps): Promise<Respon
     return eventStream(resultEvent({ ...cached, cached: true }), requestId);
   }
 
+  let counted = false;
+  /** For a failure before a model started: the visitor got nothing and no model ran. */
+  const giveBack = async (): Promise<void> => {
+    if (!counted || !deps.giveBackQuestion) return;
+    try {
+      await deps.giveBackQuestion();
+    } catch (error) {
+      log({ event: "give_back_failed", request_id: requestId, cause: String(error) });
+    }
+  };
+
   if (deps.takeQuestion) {
     let taken: TakeResult;
     try {
@@ -117,20 +137,23 @@ export async function askStream(question: string, deps: AskDeps): Promise<Respon
       return refuse("internal_error", error);
     }
     if (!taken.ok) return refuse("rate_limited", `over the ${taken.limit} limit`);
+    counted = true;
   }
 
   let chunks: Chunk[];
   try {
     chunks = await deps.retrieve(question);
   } catch (error) {
+    await giveBack();
     return refuse("retrieval_failed", error);
   }
 
   const signal = (deps.answerDeadline ?? (() => AbortSignal.timeout(ANSWER_TIMEOUT_MS)))();
-  let started;
+  let started: ModelStream;
   try {
     started = await deps.startModel(buildMessages(question, chunks), signal);
   } catch (error) {
+    await giveBack();
     return refuse(modelFailure(signal), error);
   }
 
@@ -168,6 +191,7 @@ export async function askStream(question: string, deps: AskDeps): Promise<Respon
       log({ event: "ask_failed", request_id: requestId, error: code, cause: String(error) });
       return failed(code, requestId);
     },
+    gone: () => log({ event: "client_gone", request_id: requestId }),
     waitUntil,
   });
   return eventStream(body, requestId);
